@@ -1,0 +1,22 @@
+[Unit]
+Description=mailhub: NodeSeek Mail + Gmail/IMAP manager (egress via SOCKS5)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/mailhub/mailhub.env
+ExecStart=/usr/local/bin/mailhub serve
+Restart=always
+RestartSec=5
+User=mailhub
+Group=mailhub
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mailhub
+PrivateTmp=true
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

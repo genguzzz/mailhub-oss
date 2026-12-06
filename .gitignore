@@ -1,0 +1,9 @@
+
+data/
+*.db
+*.db-*
+.env
+*.env
+!deploy/mailhub.env.example
+.DS_Store
+dist/

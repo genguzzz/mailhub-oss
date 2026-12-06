@@ -1,0 +1,13 @@
+.git
+.github
+data
+dist
+deploy
+*.db
+*.db-*
+*.env
+.env
+*_test.go
+README.md
+Dockerfile
+.dockerignore
