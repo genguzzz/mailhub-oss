@@ -112,11 +112,15 @@ func fmtMsg(m map[string]any) string {
 	if n, _ := m["fromName"].(string); n != "" {
 		from = n + " <" + from + ">"
 	}
+	target := fmt.Sprint(m["mailbox"])
+	if to, _ := m["to"].(string); to != "" && to != target {
+		target = to + " (via " + target + ")"
+	}
 	code := ""
 	if c, _ := m["code"].(string); c != "" {
 		code = "   【" + c + "】"
 	}
-	return fmt.Sprintf("%s  %v  <- %s\n    %v%s\n    uid=%v", fmtTime(m["receivedAt"]), m["mailbox"], from, m["subject"], code, m["uid"])
+	return fmt.Sprintf("%s  %s  <- %s\n    %v%s\n    uid=%v", fmtTime(m["receivedAt"]), target, from, m["subject"], code, m["uid"])
 }
 
 func runCLI(args []string) int {

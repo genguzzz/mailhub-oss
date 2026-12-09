@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -181,5 +183,106 @@ func TestCreateMailbox(t *testing.T) {
 	code, j = req(t, h, "POST", "/api/nodeseek/check", `{"address":"bar"}`)
 	if code != 200 || j["available"] != true || j["address"] != "bar@nodeseek.org" {
 		t.Fatalf("check: %d %v", code, j)
+	}
+}
+
+func TestForwardedRecipientQueryAndWait(t *testing.T) {
+	s, _, h := setup(t)
+	if err := s.store.UpsertMailbox("imap:gmail", "imap", "gmail", "gmail", "me@gmail.com", "active", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.Save(&Message{
+		UID: "imap:gmail:INBOX:1:<1>", Provider: "imap", Account: "gmail",
+		Mailbox: "me@gmail.com", To: "Alice@iCloud.com", From: "auth@service.com",
+		Subject: "Your code", Text: "Your verification code is 112233", Code: "112233",
+		ReceivedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Query by forwarded recipient address
+	code, j := req(t, h, "GET", "/api/code?to=alice@icloud.com&since=600", "")
+	if code != 200 || j["code"] != "112233" {
+		t.Fatalf("code by forwarded to: %d %v", code, j)
+	}
+	msg := j["message"].(map[string]any)
+	if msg["mailbox"] != "me@gmail.com" || msg["to"] != "alice@icloud.com" {
+		t.Fatalf("unexpected mailbox/to: %v", msg)
+	}
+
+	// Query by IMAP mailbox address remains backwards-compatible
+	code, j = req(t, h, "GET", "/api/messages?to=me@gmail.com", "")
+	if code != 200 || len(j["data"].([]any)) != 1 {
+		t.Fatalf("messages by mailbox: %d %v", code, j)
+	}
+
+	// Mailbox message count still attributes forwarded mail to the IMAP account
+	_, j = req(t, h, "GET", "/api/mailboxes", "")
+	b := j["data"].([]any)[0].(map[string]any)
+	if b["address"] != "me@gmail.com" || b["messages"].(float64) != 1 {
+		t.Fatalf("mailboxes count: %v", b)
+	}
+
+	// Long-poll wait distinguishes concurrent forwarded recipients on the same Gmail account
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		s.store.Save(&Message{
+			UID: "imap:gmail:INBOX:2:<2>", Provider: "imap", Account: "gmail",
+			Mailbox: "me@gmail.com", To: "carol@icloud.com", From: "auth@service.com",
+			Subject: "Your code", Text: "Your verification code is 999999", Code: "999999",
+			ReceivedAt: time.Now(),
+		})
+		time.Sleep(150 * time.Millisecond)
+		s.store.Save(&Message{
+			UID: "imap:gmail:INBOX:3:<3>", Provider: "imap", Account: "gmail",
+			Mailbox: "me@gmail.com", To: "bob@icloud.com", From: "auth@service.com",
+			Subject: "Your code", Text: "Your verification code is 445566", Code: "445566",
+			ReceivedAt: time.Now(),
+		})
+	}()
+	code, j = req(t, h, "GET", "/api/wait?to=bob@icloud.com&timeout=5&since=1", "")
+	if code != 200 || j["code"] != "445566" {
+		t.Fatalf("wait by forwarded to: %d %v", code, j)
+	}
+}
+
+func TestLegacyDBMigration(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "mailhub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+CREATE TABLE messages (
+  uid TEXT PRIMARY KEY, provider TEXT, account TEXT, mailbox TEXT, remote_id TEXT,
+  from_addr TEXT, from_name TEXT, subject TEXT, text TEXT, received_at INTEGER,
+  code TEXT, links TEXT, folder TEXT, inserted_at INTEGER);
+INSERT INTO messages (uid,provider,account,mailbox,from_addr,subject,text,received_at,code,folder,inserted_at)
+VALUES ('imap:legacy:1','imap','gmail','legacy@gmail.com','a@b.com','Old','Code 123456',1700000000000,'123456','INBOX',1700000000000);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	st, err := OpenStore(dir)
+	if err != nil {
+		t.Fatalf("OpenStore migration: %v", err)
+	}
+	old, err := st.Get("imap:legacy:1")
+	if err != nil || old == nil || old.Mailbox != "legacy@gmail.com" || old.To != "" {
+		t.Fatalf("legacy row: %+v err=%v", old, err)
+	}
+	if list, err := st.Query(Filter{To: "legacy@gmail.com"}); err != nil || len(list) != 1 {
+		t.Fatalf("legacy query: len=%d err=%v", len(list), err)
+	}
+	if _, err := st.Save(&Message{
+		UID: "imap:legacy:2", Provider: "imap", Account: "gmail",
+		Mailbox: "legacy@gmail.com", To: "alias@icloud.com", From: "a@b.com",
+		Subject: "New", Text: "Code 654321", Code: "654321", ReceivedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("save after migration: %v", err)
+	}
+	if list, err := st.Query(Filter{To: "alias@icloud.com"}); err != nil || len(list) != 1 || list[0].Code != "654321" {
+		t.Fatalf("query new to_addr after migration: %+v err=%v", list, err)
 	}
 }

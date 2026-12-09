@@ -310,7 +310,7 @@ func (n *NodeSeek) Poll(ctx context.Context, folders []string, mailboxID int64, 
 				text = text[:20000]
 			}
 			isNew, err := n.store.Save(&Message{UID: uid, Provider: "nodeseek", Account: nsAccount, Mailbox: full.ToAddress,
-				RemoteID: strconv.FormatInt(m.ID, 10), From: full.FromAddress, FromName: full.FromName, Subject: full.Subject,
+				RemoteID: strconv.FormatInt(m.ID, 10), From: full.FromAddress, FromName: full.FromName, To: full.ToAddress, Subject: full.Subject,
 				Text: text, ReceivedAt: recv.UTC(), Code: code, Links: ExtractLinks(text, full.BodyHTML), Folder: folder})
 			if err != nil {
 				return added, err
