@@ -54,7 +54,11 @@ func notifyBark(cfg *Config, m *Message) {
 	if cfg.BarkURL == "" || m.Code == "" {
 		return
 	}
-	body := m.Mailbox + " · " + firstNonEmpty(m.FromName, m.From) + " · " + m.Subject
+	target := m.Mailbox
+	if m.To != "" && m.To != m.Mailbox {
+		target = m.To
+	}
+	body := target + " · " + firstNonEmpty(m.FromName, m.From) + " · " + m.Subject
 	if r := []rune(body); len(r) > 200 {
 		body = string(r[:200])
 	}
@@ -108,7 +112,11 @@ func serve() {
 			if m.Code != "" {
 				c = " | code=" + m.Code
 			}
-			log.Printf("new mail [%s] %s <- %s | %s%s", m.Provider, m.Mailbox, m.From, m.Subject, c)
+			target := m.Mailbox
+			if m.To != "" && m.To != m.Mailbox {
+				target = m.To + " (via " + m.Mailbox + ")"
+			}
+			log.Printf("new mail [%s] %s <- %s | %s%s", m.Provider, target, m.From, m.Subject, c)
 			go notifyBark(cfg, m)
 		}
 	}()

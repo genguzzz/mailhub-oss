@@ -3,7 +3,7 @@
 A self-hosted mailbox manager in Go: one static binary, about 20 MB of RAM. It does three things:
 
 - **NodeSeek Mail** (seek.li): uses the official Open API (`/openapi/v1`, `sk_live_` key). It tracks every mailbox on the account; creates, releases and restores mailboxes; and backfills recent mail for newly created ones.
-- **Gmail / any IMAP**: built on [go-imap v2](https://github.com/emersion/go-imap). It opens folders read-only (EXAMINE), so read/unread state never changes. It keeps an IDLE push connection, refreshed every 9 minutes, and resumes from the last seen UID after a restart.
+- **Gmail / any IMAP**: built on [go-imap v2](https://github.com/emersion/go-imap). It opens folders read-only (EXAMINE), so read/unread state never changes. It keeps an IDLE push connection, refreshed every 9 minutes, and resumes from the last seen UID after a restart. Original recipient headers (`To`, `Delivered-To`, `X-Original-To`, etc.) are preserved so `--to` works with forwarded mail and aliases.
 - **Verification codes**: extracts codes and verification links, offers a long-poll `wait` endpoint so scripts can block until a code arrives, and can optionally push codes to [Bark](https://github.com/Finb/Bark).
 
 **All outbound traffic goes through a SOCKS5 proxy** (`MAILHUB_PROXY=socks5://host:port`). Both the NodeSeek HTTP client and the IMAP connections dial through it, and there is no silent direct fallback. Set `MAILHUB_PROXY=direct` to opt out explicitly.

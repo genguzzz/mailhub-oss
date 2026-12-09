@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/mail"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,6 +144,7 @@ func (w *IMAPWatcher) ingest(c *imapclient.Client, acc IMAPAccount, path string,
 		if l, _ := env.AddressList("From"); len(l) > 0 {
 			fromAddr, fromName = l[0].Address, l[0].Name
 		}
+		toAddr := extractRecipients(env, acc.User)
 		recv := buf.InternalDate
 		if d, err := env.Date(); err == nil {
 			recv = d
@@ -150,7 +152,7 @@ func (w *IMAPWatcher) ingest(c *imapclient.Client, acc IMAPAccount, path string,
 		mid := strings.Trim(env.GetHeader("Message-Id"), "<> ")
 		uid := fmt.Sprintf("imap:%s:%s:%d:<%s>", acc.Name, path, buf.UID, mid)
 		isNew, err := w.store.Save(&Message{UID: uid, Provider: "imap", Account: acc.Name, Mailbox: acc.User,
-			RemoteID: strconv.FormatUint(uint64(buf.UID), 10), From: fromAddr, FromName: fromName, Subject: subject,
+			RemoteID: strconv.FormatUint(uint64(buf.UID), 10), From: fromAddr, FromName: fromName, To: toAddr, Subject: subject,
 			Text: text, ReceivedAt: recv.UTC(), Code: ExtractCode(subject, text), Links: ExtractLinks(text, env.HTML), Folder: path})
 		if err != nil {
 			cmd.Close()
@@ -161,6 +163,103 @@ func (w *IMAPWatcher) ingest(c *imapclient.Client, acc IMAPAccount, path string,
 		}
 	}
 	return max, added, cmd.Close()
+}
+
+// recipientHeaders lists forwarding and delivery headers checked in addition to To,
+// so forwarded mail (e.g. iCloud/Cloudflare -> Gmail) and aliases match --to queries.
+var recipientHeaders = []string{
+	"X-Original-To",
+	"Original-Recipient",
+	"Envelope-To",
+	"X-Envelope-To",
+	"X-Forwarded-To",
+	"Delivered-To",
+	"X-Forwarded-For",
+}
+
+func normalizeEmail(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	local, domain, ok := strings.Cut(s, "@")
+	if !ok || local == "" || domain == "" || !strings.Contains(domain, ".") {
+		return ""
+	}
+	return s
+}
+
+func parseHeaderAddresses(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	// RFC 3464 Original-Recipient: "rfc822;user@example.com"
+	if pfx, rest, ok := strings.Cut(raw, ";"); ok && strings.EqualFold(strings.TrimSpace(pfx), "rfc822") {
+		raw = strings.TrimSpace(rest)
+	}
+	if list, err := mail.ParseAddressList(raw); err == nil {
+		out := make([]string, 0, len(list))
+		for _, a := range list {
+			if addr := normalizeEmail(a.Address); addr != "" {
+				out = append(out, addr)
+			}
+		}
+		return out
+	}
+	// Fallback for space-separated headers (e.g. Gmail's X-Forwarded-For) or malformed headers.
+	var out []string
+	for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	}) {
+		tok = strings.Trim(tok, "<>\"'()")
+		if a, err := mail.ParseAddress(tok); err == nil {
+			if addr := normalizeEmail(a.Address); addr != "" {
+				out = append(out, addr)
+			}
+		}
+	}
+	return out
+}
+
+func extractRecipients(env *enmime.Envelope, mailbox string) string {
+	const maxToAddrs, maxTotalAddrs = 5, 10
+	mb := strings.ToLower(strings.TrimSpace(mailbox))
+	seen := map[string]bool{}
+	var out []string
+	add := func(addr string, skipMailbox bool, limit int) {
+		addr = normalizeEmail(addr)
+		if addr == "" || seen[addr] || len(out) >= limit {
+			return
+		}
+		if skipMailbox && addr == mb {
+			return
+		}
+		seen[addr] = true
+		out = append(out, addr)
+	}
+
+	if list, err := env.AddressList("To"); err == nil && len(list) > 0 {
+		for _, a := range list {
+			add(a.Address, false, maxToAddrs)
+		}
+	} else {
+		for _, v := range env.GetHeaderValues("To") {
+			for _, addr := range parseHeaderAddresses(v) {
+				add(addr, false, maxToAddrs)
+			}
+		}
+	}
+	for _, h := range recipientHeaders {
+		for _, v := range env.GetHeaderValues(h) {
+			for _, addr := range parseHeaderAddresses(v) {
+				// Mailbox already stores acc.User; skipping it in envelope headers keeps
+				// forwarded messages clean (e.g. "alice@icloud.com" instead of also appending Gmail).
+				add(addr, true, maxTotalAddrs)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return mb
+	}
+	return strings.Join(out, ", ")
 }
 
 type uidState struct {

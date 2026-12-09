@@ -20,6 +20,7 @@ type Message struct {
 	RemoteID   string    `json:"remoteId"`
 	From       string    `json:"from"`
 	FromName   string    `json:"fromName"`
+	To         string    `json:"to,omitempty"`
 	Subject    string    `json:"subject"`
 	Code       string    `json:"code,omitempty"`
 	Links      []string  `json:"links"`
@@ -48,7 +49,7 @@ type Filter struct {
 
 func (f Filter) Match(m *Message) bool {
 	lc := strings.ToLower
-	if f.To != "" && !strings.Contains(m.Mailbox, lc(f.To)) {
+	if f.To != "" && !strings.Contains(lc(m.Mailbox), lc(f.To)) && !strings.Contains(lc(m.To), lc(f.To)) {
 		return false
 	}
 	if f.From != "" && !strings.Contains(m.From, lc(f.From)) && !strings.Contains(lc(m.FromName), lc(f.From)) {
@@ -84,7 +85,7 @@ func OpenStore(dir string) (*Store, error) {
 	_, err = db.Exec(`
 CREATE TABLE IF NOT EXISTS messages (
   uid TEXT PRIMARY KEY, provider TEXT, account TEXT, mailbox TEXT, remote_id TEXT,
-  from_addr TEXT, from_name TEXT, subject TEXT, text TEXT, received_at INTEGER,
+  from_addr TEXT, from_name TEXT, to_addr TEXT, subject TEXT, text TEXT, received_at INTEGER,
   code TEXT, links TEXT, folder TEXT, inserted_at INTEGER);
 CREATE INDEX IF NOT EXISTS idx_msg_mailbox ON messages(mailbox, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_msg_recv ON messages(received_at DESC);
@@ -93,9 +94,45 @@ CREATE TABLE IF NOT EXISTS mailboxes (
   status TEXT, created_at TEXT, raw TEXT, seen_at INTEGER);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);`)
 	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureColumn(db, "messages", "to_addr", "TEXT"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_msg_to ON messages(to_addr, received_at DESC)`); err != nil {
+		db.Close()
 		return nil, err
 	}
 	return &Store{db: db, subs: map[chan *Message]struct{}{}}, nil
+}
+
+func ensureColumn(db *sql.DB, table, col, typ string) error {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == col {
+			found = true
+		}
+	}
+	err = rows.Err()
+	rows.Close() // close before Exec: sqlite pool has MaxOpenConns=1
+	if err != nil || found {
+		return err
+	}
+	_, err = db.Exec("ALTER TABLE " + table + " ADD COLUMN " + col + " " + typ)
+	return err
 }
 
 func nullStr(s string) any {
@@ -107,7 +144,7 @@ func nullStr(s string) any {
 
 // Save inserts a message; returns true (and notifies subscribers) if it is new.
 func (s *Store) Save(m *Message) (bool, error) {
-	m.Mailbox, m.From = strings.ToLower(m.Mailbox), strings.ToLower(m.From)
+	m.Mailbox, m.From, m.To = strings.ToLower(m.Mailbox), strings.ToLower(m.From), strings.ToLower(strings.TrimSpace(m.To))
 	var links any
 	if len(m.Links) > 0 {
 		b, _ := json.Marshal(m.Links)
@@ -117,8 +154,8 @@ func (s *Store) Save(m *Message) (bool, error) {
 		m.Folder = "inbox"
 	}
 	r, err := s.db.Exec(`INSERT OR IGNORE INTO messages
- (uid,provider,account,mailbox,remote_id,from_addr,from_name,subject,text,received_at,code,links,folder,inserted_at)
- VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, m.UID, m.Provider, m.Account, m.Mailbox, m.RemoteID, m.From, m.FromName,
+ (uid,provider,account,mailbox,remote_id,from_addr,from_name,to_addr,subject,text,received_at,code,links,folder,inserted_at)
+ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, m.UID, m.Provider, m.Account, m.Mailbox, m.RemoteID, m.From, m.FromName, nullStr(m.To),
 		m.Subject, m.Text, m.ReceivedAt.UnixMilli(), nullStr(m.Code), links, m.Folder, time.Now().UnixMilli())
 	if err != nil {
 		return false, err
@@ -149,7 +186,7 @@ func scanMsg(rs interface{ Scan(...any) error }) (*Message, error) {
 	var m Message
 	var code, links, text sql.NullString
 	var recv int64
-	if err := rs.Scan(&m.UID, &m.Provider, &m.Account, &m.Mailbox, &m.RemoteID, &m.From, &m.FromName, &m.Subject,
+	if err := rs.Scan(&m.UID, &m.Provider, &m.Account, &m.Mailbox, &m.RemoteID, &m.From, &m.FromName, &m.To, &m.Subject,
 		&text, &recv, &code, &links, &m.Folder); err != nil {
 		return nil, err
 	}
@@ -161,7 +198,7 @@ func scanMsg(rs interface{ Scan(...any) error }) (*Message, error) {
 	return &m, nil
 }
 
-const msgCols = `uid,provider,account,mailbox,COALESCE(remote_id,''),COALESCE(from_addr,''),COALESCE(from_name,''),COALESCE(subject,''),text,received_at,code,links,COALESCE(folder,'')`
+const msgCols = `uid,provider,account,mailbox,COALESCE(remote_id,''),COALESCE(from_addr,''),COALESCE(from_name,''),COALESCE(to_addr,''),COALESCE(subject,''),text,received_at,code,links,COALESCE(folder,'')`
 
 func (s *Store) Get(uid string) (*Message, error) {
 	m, err := scanMsg(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE uid=?`, uid))
@@ -176,7 +213,7 @@ func (s *Store) Query(f Filter) ([]*Message, error) {
 	var a []any
 	like := func(v string) string { return "%" + strings.ToLower(v) + "%" }
 	if f.To != "" {
-		w, a = append(w, "mailbox LIKE ?"), append(a, like(f.To))
+		w, a = append(w, "(mailbox LIKE ? OR to_addr LIKE ?)"), append(a, like(f.To), like(f.To))
 	}
 	if f.From != "" {
 		w, a = append(w, "(from_addr LIKE ? OR lower(from_name) LIKE ?)"), append(a, like(f.From), like(f.From))
