@@ -8,6 +8,7 @@ deploy
 *.env
 .env
 *_test.go
+**/*_test.go
 README.md
 Dockerfile
 .dockerignore

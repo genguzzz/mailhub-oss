@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"database/sql"
@@ -24,6 +24,7 @@ type Message struct {
 	Code       string    `json:"code,omitempty"`
 	Links      []string  `json:"links"`
 	Folder     string    `json:"folder"`
+	Rcpt       string    `json:"rcpt,omitempty"` // IMAP: the alias this mail was delivered to (e.g. user+site@gmail.com)
 	ReceivedAt time.Time `json:"receivedAt"`
 	Text       string    `json:"text,omitempty"`
 }
@@ -37,13 +38,31 @@ type Mailbox struct {
 	CreatedAt     string     `json:"createdAt,omitempty"`
 	Messages      int        `json:"messages"`
 	LastMessageAt *time.Time `json:"lastMessageAt"`
+	SeenAt        int64      `json:"seenAt,omitempty"` // ms; last time the provider listed this mailbox
 }
 
+// Filter selects messages. To, From and Q are case-insensitive substring matches.
 type Filter struct {
 	To, From, Q, Provider string
-	Since                 time.Time
+	Mailbox               string   // exact address; also matches Rcpt (the IMAP plus-alias)
+	FromDomains           []string // nil = no filter; else the sender domain equals or is a subdomain of one (empty matches nothing)
+	Since, Before         time.Time
 	HasCode               bool
-	Limit                 int
+	Limit                 int // <=0 or >500 -> 20
+}
+
+// fromDomainOK reports whether addr's domain is one of domains or a subdomain of one.
+func fromDomainOK(addr string, domains []string) bool {
+	_, d, ok := strings.Cut(strings.ToLower(addr), "@")
+	if !ok {
+		return false
+	}
+	for _, x := range domains {
+		if x = strings.ToLower(x); d == x || strings.HasSuffix(d, "."+x) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f Filter) Match(m *Message) bool {
@@ -61,6 +80,15 @@ func (f Filter) Match(m *Message) bool {
 		return false
 	}
 	if f.HasCode && m.Code == "" {
+		return false
+	}
+	if f.Mailbox != "" && m.Mailbox != lc(f.Mailbox) && m.Rcpt != lc(f.Mailbox) {
+		return false
+	}
+	if f.FromDomains != nil && !fromDomainOK(m.From, f.FromDomains) {
+		return false
+	}
+	if !f.Before.IsZero() && !m.ReceivedAt.Before(f.Before) {
 		return false
 	}
 	return m.ReceivedAt.After(f.Since.Add(-time.Second))
@@ -95,8 +123,14 @@ CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);`)
 	if err != nil {
 		return nil, err
 	}
+	// v2: recipient alias for IMAP mail (ignored error = column already exists)
+	db.Exec(`ALTER TABLE messages ADD COLUMN rcpt TEXT`)
+	db.Exec(`CREATE INDEX IF NOT EXISTS idx_msg_rcpt ON messages(rcpt, received_at DESC)`)
 	return &Store{db: db, subs: map[chan *Message]struct{}{}}, nil
 }
+
+// DB exposes the underlying database so host applications can keep their own tables in the same file.
+func (s *Store) DB() *sql.DB { return s.db }
 
 func nullStr(s string) any {
 	if s == "" {
@@ -107,7 +141,7 @@ func nullStr(s string) any {
 
 // Save inserts a message; returns true (and notifies subscribers) if it is new.
 func (s *Store) Save(m *Message) (bool, error) {
-	m.Mailbox, m.From = strings.ToLower(m.Mailbox), strings.ToLower(m.From)
+	m.Mailbox, m.From, m.Rcpt = strings.ToLower(m.Mailbox), strings.ToLower(m.From), strings.ToLower(m.Rcpt)
 	var links any
 	if len(m.Links) > 0 {
 		b, _ := json.Marshal(m.Links)
@@ -117,9 +151,9 @@ func (s *Store) Save(m *Message) (bool, error) {
 		m.Folder = "inbox"
 	}
 	r, err := s.db.Exec(`INSERT OR IGNORE INTO messages
- (uid,provider,account,mailbox,remote_id,from_addr,from_name,subject,text,received_at,code,links,folder,inserted_at)
- VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, m.UID, m.Provider, m.Account, m.Mailbox, m.RemoteID, m.From, m.FromName,
-		m.Subject, m.Text, m.ReceivedAt.UnixMilli(), nullStr(m.Code), links, m.Folder, time.Now().UnixMilli())
+ (uid,provider,account,mailbox,remote_id,from_addr,from_name,subject,text,received_at,code,links,folder,inserted_at,rcpt)
+ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, m.UID, m.Provider, m.Account, m.Mailbox, m.RemoteID, m.From, m.FromName,
+		m.Subject, m.Text, m.ReceivedAt.UnixMilli(), nullStr(m.Code), links, m.Folder, time.Now().UnixMilli(), nullStr(m.Rcpt))
 	if err != nil {
 		return false, err
 	}
@@ -150,7 +184,7 @@ func scanMsg(rs interface{ Scan(...any) error }) (*Message, error) {
 	var code, links, text sql.NullString
 	var recv int64
 	if err := rs.Scan(&m.UID, &m.Provider, &m.Account, &m.Mailbox, &m.RemoteID, &m.From, &m.FromName, &m.Subject,
-		&text, &recv, &code, &links, &m.Folder); err != nil {
+		&text, &recv, &code, &links, &m.Folder, &m.Rcpt); err != nil {
 		return nil, err
 	}
 	m.Text, m.Code, m.ReceivedAt = text.String, code.String, time.UnixMilli(recv).UTC()
@@ -161,7 +195,7 @@ func scanMsg(rs interface{ Scan(...any) error }) (*Message, error) {
 	return &m, nil
 }
 
-const msgCols = `uid,provider,account,mailbox,COALESCE(remote_id,''),COALESCE(from_addr,''),COALESCE(from_name,''),COALESCE(subject,''),text,received_at,code,links,COALESCE(folder,'')`
+const msgCols = `uid,provider,account,mailbox,COALESCE(remote_id,''),COALESCE(from_addr,''),COALESCE(from_name,''),COALESCE(subject,''),text,received_at,code,links,COALESCE(folder,''),COALESCE(rcpt,'')`
 
 func (s *Store) Get(uid string) (*Message, error) {
 	m, err := scanMsg(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE uid=?`, uid))
@@ -192,6 +226,25 @@ func (s *Store) Query(f Filter) ([]*Message, error) {
 	}
 	if f.Provider != "" {
 		w, a = append(w, "provider = ?"), append(a, f.Provider)
+	}
+	if f.Mailbox != "" {
+		mb := strings.ToLower(f.Mailbox)
+		w, a = append(w, "(mailbox = ? OR rcpt = ?)"), append(a, mb, mb)
+	}
+	if !f.Before.IsZero() {
+		w, a = append(w, "received_at < ?"), append(a, f.Before.UnixMilli())
+	}
+	if f.FromDomains != nil {
+		var or []string
+		esc := strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`)
+		for _, d := range f.FromDomains {
+			d = esc.Replace(strings.ToLower(d))
+			or, a = append(or, `(from_addr LIKE ? ESCAPE '\' OR from_addr LIKE ? ESCAPE '\')`), append(a, "%@"+d, "%."+d)
+		}
+		if len(or) == 0 {
+			or = []string{"0"}
+		}
+		w = append(w, "("+strings.Join(or, " OR ")+")")
 	}
 	q := `SELECT ` + msgCols + ` FROM messages`
 	if len(w) > 0 {
@@ -224,7 +277,7 @@ func (s *Store) UpsertMailbox(key, provider, account, remoteID, address, status,
 	return err
 }
 
-func (s *Store) MarkMailboxesGone(provider, account string, keep map[string]bool) {
+func (s *Store) markMailboxesGone(provider, account string, keep map[string]bool) {
 	rows, err := s.db.Query(`SELECT key FROM mailboxes WHERE provider=? AND account=? AND status != 'gone'`, provider, account)
 	if err != nil {
 		return
@@ -243,7 +296,7 @@ func (s *Store) MarkMailboxesGone(provider, account string, keep map[string]bool
 }
 
 func (s *Store) Mailboxes() ([]Mailbox, error) {
-	rows, err := s.db.Query(`SELECT m.provider, m.account, m.remote_id, m.address, m.status, COALESCE(m.created_at,''),
+	rows, err := s.db.Query(`SELECT m.provider, m.account, m.remote_id, m.address, m.status, COALESCE(m.created_at,''), COALESCE(m.seen_at,0),
   (SELECT COUNT(*) FROM messages x WHERE x.mailbox=m.address), (SELECT MAX(received_at) FROM messages x WHERE x.mailbox=m.address)
   FROM mailboxes m ORDER BY m.provider, m.created_at`)
 	if err != nil {
@@ -254,7 +307,7 @@ func (s *Store) Mailboxes() ([]Mailbox, error) {
 	for rows.Next() {
 		var b Mailbox
 		var last sql.NullInt64
-		if err := rows.Scan(&b.Provider, &b.Account, &b.ID, &b.Address, &b.Status, &b.CreatedAt, &b.Messages, &last); err != nil {
+		if err := rows.Scan(&b.Provider, &b.Account, &b.ID, &b.Address, &b.Status, &b.CreatedAt, &b.SeenAt, &b.Messages, &last); err != nil {
 			return nil, err
 		}
 		if last.Valid {
@@ -274,6 +327,90 @@ func (s *Store) KVGet(k string) string {
 
 func (s *Store) KVSet(k, v string) {
 	s.db.Exec(`INSERT INTO kv (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v)
+}
+
+func (s *Store) KVDelete(k string) {
+	s.db.Exec(`DELETE FROM kv WHERE k=?`, k)
+}
+
+// AddrStat summarizes the mail stored for one address.
+type AddrStat struct {
+	Messages    int
+	LastAt      *time.Time
+	LastSubject string
+	LastFrom    string
+}
+
+// addrCols are the message columns that identify an address: the mailbox, and the IMAP plus-alias.
+var addrCols = []string{"mailbox", "rcpt"}
+
+// AddressStats returns message count and newest mail per address, keyed both by Mailbox and by Rcpt
+// (a base mailbox counts all its mail, including mail sent to its aliases).
+func (s *Store) AddressStats() (map[string]AddrStat, error) {
+	out := map[string]AddrStat{}
+	for _, col := range addrCols {
+		rows, err := s.db.Query(`SELECT a, n, last, subj, frm FROM (
+  SELECT ` + col + ` AS a, COUNT(*) OVER w AS n, MAX(received_at) OVER w AS last, COALESCE(subject,'') AS subj,
+    COALESCE(from_addr,'') AS frm, ROW_NUMBER() OVER (PARTITION BY ` + col + ` ORDER BY received_at DESC) AS rn
+  FROM messages WHERE ` + col + ` IS NOT NULL AND ` + col + ` != '' WINDOW w AS (PARTITION BY ` + col + `)) WHERE rn = 1`)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var a string
+			var st AddrStat
+			var last int64
+			if err := rows.Scan(&a, &st.Messages, &last, &st.LastSubject, &st.LastFrom); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			t := time.UnixMilli(last).UTC()
+			st.LastAt = &t
+			if _, dup := out[a]; !dup {
+				out[a] = st
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// CountAfter counts, per address (Mailbox or Rcpt), the messages received after after[addr] (epoch ms).
+// Addresses missing from after count all their messages; addresses with no such messages are absent.
+func (s *Store) CountAfter(after map[string]int64) (map[string]int, error) {
+	lc := make(map[string]int64, len(after))
+	for k, v := range after {
+		lc[strings.ToLower(k)] = v
+	}
+	b, _ := json.Marshal(lc)
+	out := map[string]int{}
+	for _, col := range addrCols {
+		rows, err := s.db.Query(`WITH a(addr, t) AS (SELECT key, value FROM json_each(?))
+SELECT m.`+col+`, COUNT(*) FROM messages m LEFT JOIN a ON a.addr = m.`+col+`
+WHERE m.`+col+` IS NOT NULL AND m.`+col+` != '' AND (a.t IS NULL OR m.received_at > a.t) GROUP BY m.`+col, string(b))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var a string
+			var n int
+			if err := rows.Scan(&a, &n); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if _, dup := out[a]; !dup {
+				out[a] = n
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) Purge(days int) int64 {

@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"bytes"
@@ -40,7 +40,8 @@ func (w *IMAPWatcher) setStatus(key, state, errMsg string) {
 	w.mu.Unlock()
 }
 
-func (w *IMAPWatcher) Status() map[string]folderStatus {
+// Status reports per-folder watcher state as map[string]{state, at, error}.
+func (w *IMAPWatcher) Status() any {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := make(map[string]folderStatus, len(w.status))
@@ -133,7 +134,7 @@ func (w *IMAPWatcher) ingest(c *imapclient.Client, acc IMAPAccount, path string,
 		}
 		text := env.Text
 		if strings.TrimSpace(text) == "" {
-			text = StripHTML(env.HTML)
+			text = stripHTML(env.HTML)
 		}
 		if len(text) > 20000 {
 			text = text[:20000]
@@ -149,7 +150,7 @@ func (w *IMAPWatcher) ingest(c *imapclient.Client, acc IMAPAccount, path string,
 		}
 		mid := strings.Trim(env.GetHeader("Message-Id"), "<> ")
 		uid := fmt.Sprintf("imap:%s:%s:%d:<%s>", acc.Name, path, buf.UID, mid)
-		isNew, err := w.store.Save(&Message{UID: uid, Provider: "imap", Account: acc.Name, Mailbox: acc.User,
+		isNew, err := w.store.Save(&Message{UID: uid, Provider: "imap", Account: acc.Name, Mailbox: acc.User, Rcpt: aliasRcpt(env, acc.User),
 			RemoteID: strconv.FormatUint(uint64(buf.UID), 10), From: fromAddr, FromName: fromName, Subject: subject,
 			Text: text, ReceivedAt: recv.UTC(), Code: ExtractCode(subject, text), Links: ExtractLinks(text, env.HTML), Folder: path})
 		if err != nil {
@@ -300,4 +301,32 @@ func (w *IMAPWatcher) Run(ctx context.Context, accounts []IMAPAccount) {
 		}
 	}
 	wg.Wait()
+}
+
+// aliasRcpt returns the plus-address (user+tag@domain) of acc's mailbox this mail was delivered to, or "".
+func aliasRcpt(env *enmime.Envelope, user string) string {
+	local, domain, ok := strings.Cut(strings.ToLower(user), "@")
+	if !ok {
+		return ""
+	}
+	cands := []string{}
+	for _, h := range []string{"Delivered-To", "X-Original-To"} {
+		for _, v := range env.GetHeaderValues(h) {
+			cands = append(cands, strings.Trim(strings.TrimSpace(v), "<>"))
+		}
+	}
+	for _, h := range []string{"To", "Cc"} {
+		if l, _ := env.AddressList(h); l != nil {
+			for _, a := range l {
+				cands = append(cands, a.Address)
+			}
+		}
+	}
+	for _, c := range cands {
+		l, d, ok := strings.Cut(strings.ToLower(c), "@")
+		if ok && d == domain && strings.HasPrefix(l, local+"+") {
+			return l + "@" + d
+		}
+	}
+	return ""
 }

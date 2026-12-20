@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"bytes"
@@ -231,7 +231,7 @@ func (n *NodeSeek) MarkRead(ctx context.Context, id int64, read bool) error {
 	return n.api(ctx, "PUT", fmt.Sprintf("/mails/%d/read", id), map[string]bool{"isRead": read}, nil)
 }
 
-func (n *NodeSeek) RefreshMailboxes(ctx context.Context) ([]nsMailbox, error) {
+func (n *NodeSeek) refreshMailboxes(ctx context.Context) ([]nsMailbox, error) {
 	raws, err := n.ListMailboxes(ctx)
 	if err != nil {
 		return nil, err
@@ -252,12 +252,12 @@ func (n *NodeSeek) RefreshMailboxes(ctx context.Context) ([]nsMailbox, error) {
 		n.store.UpsertMailbox(key, "nodeseek", nsAccount, strconv.FormatInt(m.ID, 10), m.Address, status, m.CreatedAt, raw)
 		out = append(out, m)
 	}
-	n.store.MarkMailboxesGone("nodeseek", nsAccount, keep)
+	n.store.markMailboxesGone("nodeseek", nsAccount, keep)
 	return out, nil
 }
 
-// Poll fetches the newest mails (all owned mailboxes, or one) and stores new ones with full bodies.
-func (n *NodeSeek) Poll(ctx context.Context, folders []string, mailboxID int64, limit int, withUnread bool) (int, error) {
+// poll fetches the newest mails (all owned mailboxes, or one) and stores new ones with full bodies.
+func (n *NodeSeek) poll(ctx context.Context, folders []string, mailboxID int64, limit int, withUnread bool) (int, error) {
 	serverCodes := map[int64]string{}
 	if withUnread && mailboxID == 0 {
 		var u struct{ Data []nsMail }
@@ -293,7 +293,7 @@ func (n *NodeSeek) Poll(ctx context.Context, folders []string, mailboxID int64, 
 			full := d.Data.Mail
 			text := full.BodyText
 			if strings.TrimSpace(text) == "" {
-				text = StripHTML(full.BodyHTML)
+				text = stripHTML(full.BodyHTML)
 			}
 			code := serverCodes[m.ID]
 			if code == "" {
@@ -334,7 +334,7 @@ func (n *NodeSeek) Run(ctx context.Context, fast func() bool) {
 	for tick := 0; ctx.Err() == nil; tick++ {
 		err := func() error {
 			if time.Since(lastMb) > time.Duration(n.cfg.NS.MailboxRefreshSecs)*time.Second || n.store.KVGet("nodeseek:dirty") != "" {
-				l, err := n.RefreshMailboxes(ctx)
+				l, err := n.refreshMailboxes(ctx)
 				if err != nil {
 					return err
 				}
@@ -346,7 +346,7 @@ func (n *NodeSeek) Run(ctx context.Context, fast func() bool) {
 					if n.store.KVGet(k) != "" {
 						continue
 					}
-					c, err := n.Poll(ctx, []string{"inbox", "spam"}, mb.ID, 20, false)
+					c, err := n.poll(ctx, []string{"inbox", "spam"}, mb.ID, 20, false)
 					if err != nil {
 						return err
 					}
@@ -362,7 +362,7 @@ func (n *NodeSeek) Run(ctx context.Context, fast func() bool) {
 			if tick == 0 {
 				limit = 50
 			}
-			c, err := n.Poll(ctx, folders, 0, limit, slow)
+			c, err := n.poll(ctx, folders, 0, limit, slow)
 			if c > 0 {
 				log.Printf("nodeseek: +%d mails", c)
 			}

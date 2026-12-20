@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"context"
@@ -85,8 +85,12 @@ func setup(t *testing.T) (*Server, *fakeNS, *httptest.Server) {
 	eg, _ := NewEgress("socks5://127.0.0.1:1") // unused in tests except /api/status
 	ns := NewNodeSeek(cfg, eg, st)
 	ns.http, ns.minGap, ns.backoff = api.Client(), 0, 10*time.Millisecond
-	s := &Server{cfg: cfg, store: st, ns: ns, imap: NewIMAPWatcher(eg, st), eg: eg}
-	h := httptest.NewServer(s.Handler())
+	s := NewServer(cfg, st, ns, NewIMAPWatcher(eg, st), eg)
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.Route(w, r); err != nil {
+			s.WriteErr(w, r, err)
+		}
+	}))
 	t.Cleanup(h.Close)
 	return s, f, h
 }
@@ -105,28 +109,16 @@ func req(t *testing.T, h *httptest.Server, method, path, body string) (int, map[
 	return resp.StatusCode, j
 }
 
-func TestAuth(t *testing.T) {
-	_, _, h := setup(t)
-	resp, _ := http.Get(h.URL + "/api/mailboxes")
-	if resp.StatusCode != 401 {
-		t.Fatalf("want 401, got %d", resp.StatusCode)
-	}
-	resp, _ = http.Get(h.URL + "/health")
-	if resp.StatusCode != 200 {
-		t.Fatalf("health %d", resp.StatusCode)
-	}
-}
-
 func TestPollAndQuery(t *testing.T) {
 	s, f, h := setup(t)
 	f.mails = []nsMail{{ID: 10, ToAddress: "A01@nodeseek.org", FromAddress: "no-reply@x.com", FromName: "X", Subject: "Your code",
 		BodyText: "Your verification code is 482913.", ReceivedAt: time.Now().UTC().Format(time.RFC3339)}}
 	f.hits429.Store(1) // first call rate-limited, must be retried transparently
-	n, err := s.ns.Poll(context.Background(), []string{"inbox"}, 0, 20, true)
+	n, err := s.NS.poll(context.Background(), []string{"inbox"}, 0, 20, true)
 	if err != nil || n != 1 {
 		t.Fatalf("poll n=%d err=%v", n, err)
 	}
-	if n, _ := s.ns.Poll(context.Background(), []string{"inbox"}, 0, 20, false); n != 0 {
+	if n, _ := s.NS.poll(context.Background(), []string{"inbox"}, 0, 20, false); n != 0 {
 		t.Fatalf("second poll should add nothing, got %d", n)
 	}
 	code, j := req(t, h, "GET", "/api/code?to=a01&since=600", "")
@@ -137,7 +129,7 @@ func TestPollAndQuery(t *testing.T) {
 	if l := j["data"].([]any); len(l) != 1 {
 		t.Fatalf("messages: %v", j)
 	}
-	if _, err := s.ns.RefreshMailboxes(context.Background()); err != nil {
+	if _, err := s.NS.refreshMailboxes(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	_, j = req(t, h, "GET", "/api/mailboxes", "")
@@ -151,7 +143,7 @@ func TestWaitLongPoll(t *testing.T) {
 	s, _, h := setup(t)
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		s.store.Save(&Message{UID: "imap:g:INBOX:1:<x>", Provider: "imap", Account: "g", Mailbox: "me@gmail.com", From: "a@b.c",
+		s.Store.Save(&Message{UID: "imap:g:INBOX:1:<x>", Provider: "imap", Account: "g", Mailbox: "me@gmail.com", From: "a@b.c",
 			Subject: "Login code", Text: "Your login code is 739-201", Code: ExtractCode("Login code", "Your login code is 739-201"), ReceivedAt: time.Now()})
 	}()
 	start := time.Now()

@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/genguzzz/mailhub-oss/core"
 )
 
 const cliHelp = `mailhub <command>
@@ -127,7 +129,7 @@ func runCLI(args []string) int {
 	for _, f := range []string{os.Getenv("MAILHUB_ENV_FILE"), "/etc/mailhub/mailhub.env"} {
 		if f != "" {
 			if _, err := os.Stat(f); err == nil {
-				loadEnvFile(f)
+				core.LoadEnvFile(f)
 				break
 			}
 		}

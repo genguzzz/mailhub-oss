@@ -7,3 +7,4 @@ data/
 !deploy/mailhub.env.example
 .DS_Store
 dist/
+/mailhub

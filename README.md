@@ -87,6 +87,25 @@ All settings are environment variables. See [`deploy/mailhub.env.example`](deplo
 - **NodeSeek key**: on seek.li, go to Help & Support → Developer → Create key. Scopes: mail:read, mail:manage, mailbox:read, mailbox:write, folder:read, tag:read, storage:read, attachment:read. Besides the documented 60-request window, a stricter burst limiter (`AUTH_RATE_LIMITED`) trips at about 20 requests. mailhub spaces requests at least 1.5 s apart and backs off for 15 s, then 60 s, then 120 s on a 429.
 - **Gmail**: turn on 2-Step Verification and create an app password at https://myaccount.google.com/apppasswords.
 
+## Use as a library
+
+The engine lives in the Go package `github.com/genguzzz/mailhub-oss/core`; the repo-root `main` is only the CLI, the Bearer-token check and `serve`. Another program can embed the whole mail service and add its own routes and tables:
+
+```go
+cfg := core.LoadConfig() // same MAILHUB_* / NODESEEK_* / IMAP_* variables
+eg, _ := core.NewEgress(cfg.Proxy)
+st, _ := core.OpenStore(cfg.DataDir) // st.DB() can hold the host app's own tables
+srv := core.NewServer(cfg, st, core.NewNodeSeek(cfg, eg, st), core.NewIMAPWatcher(eg, st), eg)
+srv.Start(ctx) // NodeSeek polling, IMAP IDLE, retention purge, Bark
+http.Handle("/api/", myAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	if err := srv.Route(w, r); err != nil { // no auth inside Route
+		srv.WriteErr(w, r, err)
+	}
+})))
+```
+
+Besides the HTTP routes, `core` offers direct access: `Store.Query(core.Filter{...})` (with `Mailbox`, `FromDomains`, `Since`, `Before`), `Store.Subscribe()` for new mail, `Server.WaitFor` to block for a code, `Store.AddressStats()` and `Store.CountAfter()` for per-address counts, and `ExtractCode` / `ExtractLinks`.
+
 ## Bare metal (systemd)
 
 ```bash

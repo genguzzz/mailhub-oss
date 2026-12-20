@@ -1,4 +1,4 @@
-package main
+package core
 
 import "testing"
 
@@ -25,7 +25,7 @@ func TestExtractLinksAndStrip(t *testing.T) {
 	if len(l) != 1 || l[0] != "https://a.com/verify?token=1&x=2" {
 		t.Fatalf("links=%v", l)
 	}
-	if s := StripHTML("<style>x{}</style><p>Hi&nbsp;<b>there</b></p><br>code"); s != "Hi there\ncode" {
+	if s := stripHTML("<style>x{}</style><p>Hi&nbsp;<b>there</b></p><br>code"); s != "Hi there\ncode" {
 		t.Fatalf("strip=%q", s)
 	}
 }

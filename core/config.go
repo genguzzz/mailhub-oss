@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"bufio"
@@ -29,8 +29,8 @@ type Config struct {
 	BarkURL string
 }
 
-// loadEnvFile sets variables from KEY=VALUE lines unless already set in the environment.
-func loadEnvFile(path string) {
+// LoadEnvFile sets variables from KEY=VALUE lines unless already set in the environment.
+func LoadEnvFile(path string) {
 	f, err := os.Open(path)
 	if err != nil {
 		return
@@ -80,7 +80,7 @@ func splitList(s string) []string {
 
 func LoadConfig() *Config {
 	if p := os.Getenv("MAILHUB_ENV_FILE"); p != "" {
-		loadEnvFile(p)
+		LoadEnvFile(p)
 	}
 	c := &Config{
 		Listen:        env("MAILHUB_LISTEN", "127.0.0.1:8096"),

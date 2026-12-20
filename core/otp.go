@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"html"
@@ -25,7 +25,7 @@ var (
 	reURLWant = regexp.MustCompile(`(?i)(verif|confirm|activat|validate|magic|token=|signin|login|auth|reset)`)
 )
 
-func StripHTML(s string) string {
+func stripHTML(s string) string {
 	s = reStyle.ReplaceAllString(s, " ")
 	s = reBr.ReplaceAllString(s, "\n")
 	s = reTag.ReplaceAllString(s, " ")
